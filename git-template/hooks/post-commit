@@ -1,0 +1,94 @@
+#!/bin/sh
+# ActivityLog hook: writes one detailed entry for each new commit to the repo ActivityLog, and pushes it.
+# Home of this file: the repo _Template_, folder git-template/hooks. Every repo on a PC uses it, because the
+# global git settings core.hooksPath and init.templateDir name that folder (see FirstTimeInstall.txt).
+#
+# ACTIVITYLOG_DIR      another folder than ~/Documents/GitHub/ActivityLog
+# ACTIVITYLOG_NO_PUSH  set it to 1 to write the entry without GitHub
+
+[ -n "$ACTIVITY_LOG_HOOK" ] && exit 0
+export ACTIVITY_LOG_HOOK=1
+
+LOG="${ACTIVITYLOG_DIR:-$HOME/Documents/GitHub/ActivityLog}"
+REPO="$(git rev-parse --show-toplevel)" || exit 0
+GITDIR="$(git rev-parse --absolute-git-dir)" || exit 0
+COUNT_FILE="$GITDIR/commit_count"
+
+if [ ! -f "$LOG/tools/logentry.py" ]; then
+  echo "ActivityLog: $LOG is missing or old, so this commit was not logged."
+  exit 0
+fi
+[ "$REPO" = "$(cd "$LOG" && git rev-parse --show-toplevel)" ] && exit 0
+
+# The number of commits that are not on GitHub yet. It grows while the PC is offline.
+COUNT=$(cat "$COUNT_FILE" 2>/dev/null)
+case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
+COUNT=$((COUNT + 1))
+echo "$COUNT" > "$COUNT_FILE"
+NEW=$(git log -n "$COUNT" --reverse --date=short --pretty='%H %aI %ad')
+
+# Git passes settings of the repo that made the commit. They must not reach ActivityLog.
+unset $(git rev-parse --local-env-vars)
+PY=$(command -v python || command -v python3) || { echo "ActivityLog: python was not found."; exit 0; }
+cd "$LOG" || exit 0
+
+# One hook at a time. A lock older than 5 minutes is left over from a crash.
+LOCK="$LOG/.git/activitylog.lock"
+TRIES=0
+while ! mkdir "$LOCK" 2>/dev/null; do
+  [ -n "$(find "$LOCK" -maxdepth 0 -mmin +5 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && continue
+  TRIES=$((TRIES + 1))
+  [ "$TRIES" -gt 60 ] && { echo "ActivityLog: busy. The next commit logs this one too."; exit 0; }
+  sleep 1
+done
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+save() {  # save <message> [date]: commit public/ when it changed
+  "$PY" tools/build_index.py --public > /dev/null || return 1
+  git add public || return 1
+  git diff --cached --quiet && return 0
+  if [ -n "$2" ]; then
+    GIT_AUTHOR_DATE="$2" GIT_COMMITTER_DATE="$2" git commit -q -m "$1"
+  else
+    git commit -q -m "$1"
+  fi
+}
+
+sync() {  # download, and merge the entries of the other PCs
+  git fetch -q || return 1
+  git merge-base --is-ancestor '@{u}' HEAD && return 0
+  # .gitattributes keeps the lines of both sides in the logs. -X ours covers only index.db, which is built again.
+  if ! git merge -q --no-edit -X ours '@{u}'; then
+    git merge --abort 2>/dev/null
+    return 1
+  fi
+  "$PY" tools/merge_logs.py && save "log: merge the entries of the other PCs"
+}
+
+OK=1
+[ "$ACTIVITYLOG_NO_PUSH" = 1 ] || sync || { OK=0; echo "ActivityLog: GitHub could not be merged. The entry stays on this PC until the next commit."; }
+
+while read -r SHA TIME DAY; do
+  [ -n "$SHA" ] || continue
+  if "$PY" tools/logentry.py --repo "$REPO" --sha "$SHA" > /dev/null; then
+    save "log: 1 commit(s) logged on $DAY" "$TIME" || OK=0
+  else
+    OK=0
+  fi
+done <<END
+$NEW
+END
+
+[ "$ACTIVITYLOG_NO_PUSH" = 1 ] && exit 0
+if [ "$OK" = 1 ]; then
+  for _ in 1 2 3; do  # another PC can push between the download and the push
+    if git push -q; then
+      echo 0 > "$COUNT_FILE"
+      echo "ActivityLog: logged $COUNT commit(s)."
+      exit 0
+    fi
+    sync || break
+  done
+fi
+echo "ActivityLog: not on GitHub yet. The next commit tries again."
+exit 0
